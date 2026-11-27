@@ -15,6 +15,88 @@ namespace ScheduleAPIConsoleDemo.Tests
     public class ScheduleApiTests
     {
         [TestMethod]
+        [DataRow("RUN", true, false)]
+        [DataRow("RUN V3", true, true)]
+        [DataRow("CANCEL", false, false)]
+        [DataRow(null, false, false)]
+        public void StartupSelectionRequiresExplicitV3OptIn(string input, bool accepted, bool includeV3)
+        {
+            Assert.AreEqual(accepted, Program.TrySelectRun(input, out var actualV3));
+            Assert.AreEqual(includeV3, actualV3);
+        }
+
+        [TestMethod]
+        public void DeliberateFailureUsesCircularDependenciesAndReadsTheLinkedPssLog()
+        {
+            var service = new FlowService { FailDependencyCycle = true };
+            var input = Console.In;
+            try
+            {
+                Console.SetIn(new StringReader("\n"));
+                Demos.ExecutePssErrorDemo(service);
+            }
+            finally
+            {
+                Console.SetIn(input);
+            }
+            var dependencies = service.Requests.Where(request => request.RequestName == "msdyn_PssCreateV2")
+                .Select(request => (EntityCollection)request["EntityCollection"])
+                .Single(collection => collection.Entities[0].LogicalName == "msdyn_projecttaskdependency").Entities;
+            Assert.AreEqual(2, dependencies.Count);
+            Assert.AreEqual(dependencies[0].GetAttributeValue<EntityReference>("msdyn_predecessortask").Id,
+                dependencies[1].GetAttributeValue<EntityReference>("msdyn_successortask").Id);
+            Assert.AreEqual(dependencies[0].GetAttributeValue<EntityReference>("msdyn_successortask").Id,
+                dependencies[1].GetAttributeValue<EntityReference>("msdyn_predecessortask").Id);
+            Assert.AreEqual(1, service.PssLogReads);
+            Assert.IsFalse(service.Requests.Any(request => request.RequestName == "msdyn_AbandonOperationSetV1"));
+        }
+
+        [TestMethod]
+        public void UnexpectedSuccessDoesNotClaimAPssFailure()
+        {
+            var service = new FlowService();
+            var input = Console.In;
+            try
+            {
+                Console.SetIn(new StringReader("\n"));
+                Assert.ThrowsExactly<InvalidOperationException>(() => Demos.ExecutePssErrorDemo(service));
+            }
+            finally
+            {
+                Console.SetIn(input);
+            }
+            Assert.AreEqual(0, service.PssLogReads);
+        }
+
+        [TestMethod]
+        public void MissingPssLogIsAnExplicitTimeoutNotSuccessfulErrorDemo()
+        {
+            var service = new FakeService();
+            Assert.ThrowsExactly<TimeoutException>(() =>
+                Demos.WaitForPssErrorLog(service, service.OperationSetId.ToString(), TimeSpan.Zero));
+        }
+
+        [TestMethod]
+        public void ExecutionFaultIsExpectedOnlyWhenServerConfirmsFailedStatus()
+        {
+            var fault = new FaultException<OrganizationServiceFault>(new OrganizationServiceFault
+            {
+                Message = "PSS batch failed."
+            });
+            var service = new FakeService
+            {
+                FailAction = "msdyn_ExecuteOperationSetV1", Failure = fault, Status = 192350004
+            };
+            var failed = Assert.ThrowsExactly<OperationSetFailedException>(() =>
+                Demos.RunOperationSet(service, Guid.NewGuid(), "test", id => { }));
+            Assert.AreSame(fault, failed.InnerException);
+            service.Status = 192350000;
+            var unexpected = Assert.ThrowsExactly<FaultException<OrganizationServiceFault>>(() =>
+                Demos.RunOperationSet(service, Guid.NewGuid(), "test", id => { }));
+            Assert.AreSame(fault, unexpected);
+        }
+
+        [TestMethod]
         public void DefaultDemoUsesReturnedIdsOneBucketLookupAndSparseBulkUpdates()
         {
             var service = new FlowService();
@@ -157,12 +239,16 @@ namespace ScheduleAPIConsoleDemo.Tests
         {
             var service = new FakeService();
             Demos.WaitForOperationSet(service, service.OperationSetId.ToString(), TimeSpan.Zero);
-            foreach (var status in new int?[] { 192350002, 192350004, 999, null })
+            foreach (var status in new int?[] { 192350002, 999, null })
             {
                 service.Status = status;
                 Assert.ThrowsExactly<InvalidOperationException>(() =>
                     Demos.WaitForOperationSet(service, service.OperationSetId.ToString(), TimeSpan.Zero));
             }
+            service.Status = 192350004;
+            var failed = Assert.ThrowsExactly<OperationSetFailedException>(() =>
+                Demos.WaitForOperationSet(service, service.OperationSetId.ToString(), TimeSpan.Zero));
+            Assert.AreEqual(service.OperationSetId.ToString(), failed.OperationSetId);
             service.Status = 192350001;
             Assert.ThrowsExactly<TimeoutException>(() =>
                 Demos.WaitForOperationSet(service, service.OperationSetId.ToString(), TimeSpan.Zero));
@@ -222,6 +308,8 @@ namespace ScheduleAPIConsoleDemo.Tests
             public string FailAction { get; set; }
             public Exception Failure { get; set; } = new InvalidOperationException("Service failed");
             public int? Status { get; set; } = 192350003;
+            public EntityReference PssLogReference { get; set; }
+            public int PssLogReads { get; private set; }
 
             public virtual OrganizationResponse Execute(OrganizationRequest request)
             {
@@ -243,6 +331,17 @@ namespace ScheduleAPIConsoleDemo.Tests
                 {
                     result["msdyn_status"] = new OptionSetValue(Status.Value);
                 }
+                if (entityName == "msdyn_operationset" && PssLogReference != null)
+                {
+                    result["msdyn_psserrorlog"] = PssLogReference;
+                }
+                if (entityName == "msdyn_psserrorlog")
+                {
+                    PssLogReads++;
+                    result["msdyn_log"] = "Circular task dependency rejected by scheduler.";
+                    result["msdyn_errorcode"] = "test-cycle";
+                    result["msdyn_correlationid"] = Guid.NewGuid().ToString();
+                }
                 return result;
             }
 
@@ -260,6 +359,7 @@ namespace ScheduleAPIConsoleDemo.Tests
             public Guid TeamMemberId { get; } = Guid.NewGuid();
             public int BucketLookups { get; private set; }
             public Dictionary<Guid, Entity> Rows { get; } = new Dictionary<Guid, Entity>();
+            public bool FailDependencyCycle { get; set; }
 
             public override OrganizationResponse Execute(OrganizationRequest request)
             {
@@ -288,6 +388,12 @@ namespace ScheduleAPIConsoleDemo.Tests
                     case "msdyn_PssUpdateV2":
                     case "msdyn_PssDeleteV2":
                         Apply((EntityCollection)request["EntityCollection"], request.RequestName);
+                        if (FailDependencyCycle && ((EntityCollection)request["EntityCollection"]).Entities
+                            .Any(item => item.LogicalName == "msdyn_projecttaskdependency"))
+                        {
+                            Status = 192350004;
+                            PssLogReference = new EntityReference("msdyn_psserrorlog", Guid.NewGuid());
+                        }
                         break;
                     case "msdyn_PssUpdateResourceAssignmentContourV1":
                         var plannedWork = new JArray(JArray.Parse((string)request["UpdatedContours"]).Select(contour => new JObject
@@ -302,6 +408,16 @@ namespace ScheduleAPIConsoleDemo.Tests
                         Apply((EntityCollection)request["CreateEntityCollection"], "msdyn_PssCreateV2");
                         Apply((EntityCollection)request["UpdateEntityCollection"], "msdyn_PssUpdateV2");
                         Apply((EntityCollection)request["DeleteEntityCollection"], "msdyn_PssDeleteV2");
+                        break;
+                    case "msdyn_ExecuteOperationSetV1":
+                        if (FailDependencyCycle && Status == 192350004)
+                        {
+                            Requests.Add(request);
+                            throw new FaultException<OrganizationServiceFault>(new OrganizationServiceFault
+                            {
+                                Message = "PSS duplicate predecessor error."
+                            });
+                        }
                         break;
                 }
                 return base.Execute(request);
@@ -330,7 +446,8 @@ namespace ScheduleAPIConsoleDemo.Tests
             }
 
             public override Entity Retrieve(string entityName, Guid id, ColumnSet columnSet) =>
-                entityName == "msdyn_operationset" ? base.Retrieve(entityName, id, columnSet) : Rows[id];
+                entityName == "msdyn_operationset" || entityName == "msdyn_psserrorlog"
+                    ? base.Retrieve(entityName, id, columnSet) : Rows[id];
 
             public override EntityCollection RetrieveMultiple(QueryBase query)
             {

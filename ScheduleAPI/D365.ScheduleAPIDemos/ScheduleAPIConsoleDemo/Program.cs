@@ -11,7 +11,8 @@ namespace ScheduleAPIConsoleDemo
             if (args.Length == 1 && args[0] == "--help")
             {
                 Console.WriteLine("Usage: ScheduleAPIConsoleDemo.exe [--experimental-v3]");
-                Console.WriteLine("Default: bulk V2 and contour demos. V3 is a separate opt-in disposable-project demo.");
+                Console.WriteLine("Default: bulk V2, contour and deliberate PSS error demos. Enter RUN V3 to also include V3.");
+                Console.WriteLine("--experimental-v3 runs only the separate V3 demo.");
                 return 0;
             }
             var experimental = args.Length == 1 && args[0] == "--experimental-v3";
@@ -31,8 +32,13 @@ namespace ScheduleAPIConsoleDemo
             Console.WriteLine($"Target: {environment.GetLeftPart(UriPartial.Authority)}");
             Console.WriteLine("These demos change data and retain demo projects. Use a non-production environment.");
             Console.WriteLine("Sign in as an interactive user with a Microsoft Project license. Application users are unsupported.");
-            Console.Write("Type RUN to continue: ");
-            if (Console.ReadLine() != "RUN")
+            if (!experimental)
+            {
+                Console.WriteLine("The final demo deliberately fails a schedule operation to demonstrate the PSS Error Log.");
+            }
+            Console.Write(experimental ? "Type RUN to run V3 only: " :
+                "Type RUN for the default demos, or RUN V3 to also include the optional V3 demos: ");
+            if (!TrySelectRun(Console.ReadLine(), out var includeV3))
             {
                 Console.WriteLine("Cancelled; no connection or data changes attempted.");
                 return 0;
@@ -60,6 +66,11 @@ namespace ScheduleAPIConsoleDemo
                     else
                     {
                         Demos.Execute(svc);
+                        if (includeV3)
+                        {
+                            Demos.ExecuteExperimentalV3(svc);
+                        }
+                        Demos.ExecutePssErrorDemo(svc);
                     }
                 }
                 return 0;
@@ -70,6 +81,12 @@ namespace ScheduleAPIConsoleDemo
                 Console.Error.WriteLine("Demo stopped. Inspect the printed project/OperationSet IDs before retrying.");
                 return 1;
             }
+        }
+
+        internal static bool TrySelectRun(string selection, out bool includeV3)
+        {
+            includeV3 = selection == "RUN V3";
+            return selection == "RUN" || includeV3;
         }
     }
 }

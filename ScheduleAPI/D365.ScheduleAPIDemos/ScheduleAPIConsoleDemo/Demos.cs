@@ -141,6 +141,83 @@ namespace ScheduleAPIConsoleDemo
                 "project deletion is not supported by the Schedule API.");
         }
 
+        public static void ExecutePssErrorDemo(IOrganizationService service)
+        {
+            Pause("Final demo: deliberately create a circular task dependency to inspect the PSS Error Log. Press Return to continue.");
+            RequireApis(service, "msdyn_PssCreateV2");
+            var permissionCheck = new QueryExpression("msdyn_psserrorlog")
+            {
+                ColumnSet = new ColumnSet(false), TopCount = 1
+            };
+            permissionCheck.Criteria.AddCondition("msdyn_project", ConditionOperator.Equal, Guid.Empty);
+            service.RetrieveMultiple(permissionCheck);
+
+            var project = CreateProject(service, "Schedule API deliberate PSS failure demo");
+            var reference = project.ToEntityReference();
+            var bucket = GetBucket(service, reference);
+            var taskA = GetTask("Error demo task A", reference, bucket);
+            var taskB = GetTask("Error demo task B", reference, bucket);
+            RunOperationSet(service, project.Id, "Error demo: prepare two tasks", id =>
+                CallBulkAction(service, "msdyn_PssCreateV2", id, taskA, taskB));
+
+            var dependencyAB = GetDependency(reference, taskA, taskB);
+            var dependencyBA = GetDependency(reference, taskB, taskA);
+            try
+            {
+                RunOperationSet(service, project.Id, "DELIBERATE ERROR: circular dependency A -> B -> A", id =>
+                    CallBulkAction(service, "msdyn_PssCreateV2", id, dependencyAB, dependencyBA));
+            }
+            catch (OperationSetFailedException expected)
+            {
+                Console.WriteLine($"Expected scheduling-engine failure for OperationSet {expected.OperationSetId}.");
+                var log = WaitForPssErrorLog(service, expected.OperationSetId, TimeSpan.FromMinutes(1));
+                var message = log.GetAttributeValue<string>("msdyn_log");
+                if (string.IsNullOrWhiteSpace(message))
+                {
+                    throw new InvalidOperationException($"PSS Error Log {log.Id} did not return its diagnostic log.");
+                }
+                Console.WriteLine($"PSS Error Log ID: {log.Id}");
+                Console.WriteLine($"Correlation ID: {log.GetAttributeValue<string>("msdyn_correlationid")}");
+                Console.WriteLine($"Error code: {log.GetAttributeValue<string>("msdyn_errorcode")}");
+                Console.WriteLine($"PSS log: {message}");
+                Console.WriteLine("Open Settings > Schedule Integration > PSS Error Logs and locate the printed log ID.");
+                Console.WriteLine($"Deliberate error demo complete. Project {project.Id}, its tasks and failure logs remain for inspection.");
+                return;
+            }
+            throw new InvalidOperationException($"The circular dependency unexpectedly completed for project {project.Id}; no PSS failure was demonstrated.");
+        }
+
+        private static Entity GetDependency(EntityReference project, Entity predecessor, Entity successor)
+        {
+            var dependency = new Entity("msdyn_projecttaskdependency", Guid.NewGuid());
+            dependency["msdyn_project"] = project;
+            dependency["msdyn_predecessortask"] = predecessor.ToEntityReference();
+            dependency["msdyn_successortask"] = successor.ToEntityReference();
+            dependency["msdyn_linktype"] = new OptionSetValue(192350000);
+            return dependency;
+        }
+
+        internal static Entity WaitForPssErrorLog(IOrganizationService service, string operationSetId, TimeSpan timeout)
+        {
+            var watch = Stopwatch.StartNew();
+            while (true)
+            {
+                var set = service.Retrieve("msdyn_operationset", Guid.Parse(operationSetId), new ColumnSet("msdyn_psserrorlog"));
+                var logReference = set.GetAttributeValue<EntityReference>("msdyn_psserrorlog");
+                if (logReference != null)
+                {
+                    return service.Retrieve(logReference.LogicalName, logReference.Id,
+                        new ColumnSet("msdyn_log", "msdyn_errorcode", "msdyn_correlationid"));
+                }
+                if (watch.Elapsed >= timeout)
+                {
+                    throw new TimeoutException($"Failed OperationSet {operationSetId} has no linked PSS Error Log after {timeout}. " +
+                        "Check PSS Error Log read privileges and Schedule Integration; no log entry was verified.");
+                }
+                Thread.Sleep(TimeSpan.FromSeconds(1));
+            }
+        }
+
         private static void DemonstrateUnsupportedTransaction(IOrganizationService service)
         {
             var project = new Entity("msdyn_project", Guid.NewGuid());
@@ -221,7 +298,30 @@ namespace ScheduleAPIConsoleDemo
                 execute["OperationSetId"] = id;
                 // A transport failure can occur after acceptance; never automatically resubmit or abandon it.
                 submissionAttempted = true;
-                var response = ReadOperationResponse(service.Execute(execute));
+                OrganizationResponse execution;
+                try
+                {
+                    execution = service.Execute(execute);
+                }
+                catch (FaultException<OrganizationServiceFault> fault)
+                {
+                    OptionSetValue status;
+                    try
+                    {
+                        status = service.Retrieve("msdyn_operationset", Guid.Parse(id), new ColumnSet("msdyn_status"))
+                            .GetAttributeValue<OptionSetValue>("msdyn_status");
+                    }
+                    catch (Exception lookup)
+                    {
+                        throw new AggregateException($"Execution fault for OperationSet {id}; its status could not be verified.", fault, lookup);
+                    }
+                    if (status?.Value == (int)OperationSetStatus.Failed)
+                    {
+                        throw new OperationSetFailedException(id, fault);
+                    }
+                    throw;
+                }
+                var response = ReadOperationResponse(execution);
                 if (ReadOperationSetId(response) != id)
                 {
                     throw new InvalidOperationException("Execution returned a different OperationSetId.");
@@ -321,8 +421,9 @@ namespace ScheduleAPIConsoleDemo
                         Console.WriteLine($"OperationSet {id} completed.");
                         return;
                     case OperationSetStatus.Abandoned:
+                        throw new InvalidOperationException($"OperationSet {id} is abandoned (status {status.Value}).");
                     case OperationSetStatus.Failed:
-                        throw new InvalidOperationException($"OperationSet {id} is abandoned or failed (status {status.Value}).");
+                        throw new OperationSetFailedException(id);
                     case OperationSetStatus.Open:
                     case OperationSetStatus.Pending:
                         break;
@@ -469,6 +570,18 @@ namespace ScheduleAPIConsoleDemo
             {
                 Console.ReadLine();
             }
+        }
+    }
+
+    internal sealed class OperationSetFailedException : InvalidOperationException
+    {
+        public string OperationSetId { get; }
+
+        public OperationSetFailedException(string operationSetId, Exception innerException = null)
+            : base($"OperationSet {operationSetId} failed in the scheduling engine." +
+                (innerException == null ? string.Empty : $" {innerException.Message}"), innerException)
+        {
+            OperationSetId = operationSetId;
         }
     }
 
