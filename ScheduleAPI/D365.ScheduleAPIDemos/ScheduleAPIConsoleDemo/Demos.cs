@@ -1,272 +1,436 @@
-﻿using Microsoft.Xrm.Sdk;
+using Microsoft.Xrm.Sdk;
 using Microsoft.Xrm.Sdk.Messages;
 using Microsoft.Xrm.Sdk.Query;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using System;
-using System.Runtime.Serialization;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
 using System.ServiceModel;
+using System.Threading;
 
 namespace ScheduleAPIConsoleDemo
 {
     public class Demos
     {
+        private static readonly TimeSpan CompletionTimeout = TimeSpan.FromMinutes(5);
+
+        private enum OperationSetStatus
+        {
+            Open = 192350000,
+            Pending = 192350001,
+            Abandoned = 192350002,
+            Completed = 192350003,
+            Failed = 192350004
+        }
+
         public static void Execute(IOrganizationService service)
         {
-            /*
-             * Demo 1
-             * Here were attempt to create a Project and a single Project Task using standard CRUD operations in a TransactionRequest
-             * Although the Project will get created successfully, the Project Task will fail, as Microsoft block CRUD operations targeting 
-             * this table.
-            */
+            RequireApis(service, "msdyn_PssCreateV2", "msdyn_PssUpdateV2",
+                "msdyn_PssDeleteV2", "msdyn_PssUpdateResourceAssignmentContourV1");
+            DemonstrateUnsupportedTransaction(service);
+            Pause("Demo 1 complete. Press Return to create a project using the Schedule API.");
 
-            // Create an ExecuteTransactionRequest object.
-            ExecuteTransactionRequest transactionReq = new ExecuteTransactionRequest()
+            var project = CreateProject(service, "Schedule API V2 demo");
+            var projectReference = project.ToEntityReference();
+            var teamMember = new Entity("msdyn_projectteam", Guid.NewGuid());
+            teamMember["msdyn_name"] = "Schedule API demo team member";
+            teamMember["msdyn_project"] = projectReference;
+            var teamRequest = new OrganizationRequest("msdyn_CreateTeamMemberV1");
+            teamRequest["TeamMember"] = teamMember;
+            teamMember.Id = ReadId(service.Execute(teamRequest), "TeamMemberId");
+            Console.WriteLine($"Created team member {teamMember.Id}.");
+
+            var bucket = GetBucket(service, projectReference);
+            var task1 = GetTask("1WW", projectReference, bucket);
+            var task2 = GetTask("2XX", projectReference, bucket, task1.ToEntityReference());
+            var task3 = GetTask("3YY", projectReference, bucket);
+            var task4 = GetTask("4ZZ", projectReference, bucket);
+            var assignment1 = GetResourceAssignment("R1", teamMember, task2, project);
+            var assignment2 = GetResourceAssignment("R2", teamMember, task3, project);
+            var creates = new[] { task1, task2, task3, task4, assignment1, assignment2 };
+
+            RunOperationSet(service, project.Id, "Demo 2: bulk create", id =>
+                CallBulkAction(service, "msdyn_PssCreateV2", id, creates));
+            foreach (var entity in creates)
             {
-                // Create an empty organization request collection.
-                Requests = new OrganizationRequestCollection(),
+                service.Retrieve(entity.LogicalName, entity.Id, new ColumnSet(false));
+            }
+            Pause("Demo 2 complete: four tasks and two assignments verified. Press Return to update.");
+
+            var taskUpdate = new Entity(task2.LogicalName, task2.Id);
+            taskUpdate["msdyn_subject"] = "Updated Task";
+            var projectUpdate = new Entity(project.LogicalName, project.Id);
+            projectUpdate["msdyn_subject"] = "Schedule API V2 demo - updated";
+            RunOperationSet(service, project.Id, "Demo 3: bulk update", id =>
+                CallBulkAction(service, "msdyn_PssUpdateV2", id, taskUpdate, projectUpdate));
+            VerifySubject(service, taskUpdate);
+            VerifySubject(service, projectUpdate);
+            Pause("Demo 3 complete: task and project updates verified. Press Return to update a contour.");
+
+            var contours = new[]
+            {
+                new UpdatedContour
+                {
+                    Start = task2.GetAttributeValue<DateTime>("msdyn_scheduledstart"),
+                    End = task2.GetAttributeValue<DateTime>("msdyn_scheduledstart").AddDays(1),
+                    Minutes = 120
+                }
+            };
+            RunOperationSet(service, project.Id, "Demo 4: assignment contour", id =>
+            {
+                var request = new OrganizationRequest("msdyn_PssUpdateResourceAssignmentContourV1");
+                request["ResourceAssignmentId"] = assignment1.Id.ToString();
+                request["UpdatedContours"] = SerializeContours(contours);
+                request["OperationSetId"] = id;
+                ReadOperationResponse(service.Execute(request));
+            });
+            var plannedWork = service.Retrieve(assignment1.LogicalName, assignment1.Id,
+                new ColumnSet("msdyn_plannedwork")).GetAttributeValue<string>("msdyn_plannedwork");
+            VerifyContours(plannedWork, contours);
+            Console.WriteLine($"Assignment {assignment1.Id} planned work: {JToken.Parse(plannedWork)}");
+            Pause("Demo 4 complete. Press Return to delete one task and one assignment.");
+
+            RunOperationSet(service, project.Id, "Demo 5: partial cleanup", id =>
+                CallBulkAction(service, "msdyn_PssDeleteV2", id,
+                    new Entity(task4.LogicalName, task4.Id), new Entity(assignment2.LogicalName, assignment2.Id)));
+            VerifyDeleted(service, task4);
+            VerifyDeleted(service, assignment2);
+            Console.WriteLine($"Demo 5 complete. Project {project.Id}, its bucket, team member, three tasks " +
+                "and one assignment are intentionally retained for inspection. This is not full cleanup.");
+        }
+
+        public static void ExecuteExperimentalV3(IOrganizationService service)
+        {
+            RequireApis(service, "msdyn_ExecuteOperationSetV3", "msdyn_PssCreateV2", "msdyn_PssDeleteV2");
+            Console.WriteLine("Experimental V3: its public metadata does not establish support or completion semantics.");
+            var project = CreateProject(service, "Schedule API V3 disposable demo");
+            var reference = project.ToEntityReference();
+            var bucket = GetBucket(service, reference);
+            var existing = GetTask("V3 existing task", reference, bucket);
+            var toDelete = GetTask("V3 task to delete", reference, bucket);
+            RunOperationSet(service, project.Id, "V3 preparation", id =>
+                CallBulkAction(service, "msdyn_PssCreateV2", id, existing, toDelete));
+
+            var created = GetTask("V3 new task", reference, bucket);
+            var updated = new Entity(existing.LogicalName, existing.Id);
+            updated["msdyn_subject"] = "V3 updated task";
+            var request = new OrganizationRequest("msdyn_ExecuteOperationSetV3");
+            request["ProjectId"] = project.Id.ToString();
+            request["OperationSetDescription"] = "Experimental V3 create/update/delete";
+            request["CreateEntityCollection"] = new EntityCollection(new[] { created });
+            request["UpdateEntityCollection"] = new EntityCollection(new[] { updated });
+            request["DeleteEntityCollection"] = new EntityCollection(new[] { new Entity(toDelete.LogicalName, toDelete.Id) });
+            Console.WriteLine($"Submitting V3 for disposable project {project.Id}. Do not retry an ambiguous failure.");
+            var response = ReadOperationResponse(service.Execute(request));
+            Console.WriteLine($"V3 response: {response.ToString(Formatting.None)}");
+            var operationSetId = ReadOperationSetId(response);
+            WaitForOperationSet(service, operationSetId, CompletionTimeout);
+            service.Retrieve(created.LogicalName, created.Id, new ColumnSet(false));
+            VerifySubject(service, updated);
+            VerifyDeleted(service, toDelete);
+            Console.WriteLine("V3 create/update/delete effects verified.");
+
+            RunOperationSet(service, project.Id, "V3 task cleanup", id =>
+                CallBulkAction(service, "msdyn_PssDeleteV2", id,
+                    new Entity(created.LogicalName, created.Id), new Entity(existing.LogicalName, existing.Id)));
+            VerifyDeleted(service, created);
+            VerifyDeleted(service, existing);
+            Console.WriteLine($"V3 demo complete. Project {project.Id} and its bucket remain for inspection; " +
+                "project deletion is not supported by the Schedule API.");
+        }
+
+        private static void DemonstrateUnsupportedTransaction(IOrganizationService service)
+        {
+            var project = new Entity("msdyn_project", Guid.NewGuid());
+            project["msdyn_subject"] = "Schedule API unsupported CRUD demo";
+            var task = new Entity("msdyn_projecttask", Guid.NewGuid());
+            task["msdyn_project"] = project.ToEntityReference();
+            task["msdyn_subject"] = "Unsupported task create";
+            var request = new ExecuteTransactionRequest
+            {
+                Requests = new OrganizationRequestCollection
+                {
+                    new CreateRequest { Target = project },
+                    new CreateRequest { Target = task }
+                },
                 ReturnResponses = true
             };
-
-            //Declare and add a new CreateRequest for the Project to the ExecuteTransactionRequest
-            Guid projectID = Guid.NewGuid();
-            Entity project = new Entity("msdyn_project", projectID);
-            project["msdyn_subject"] = "Demo 1 Project";
-
-            CreateRequest projectCR = new CreateRequest { Target = project };
-            transactionReq.Requests.Add(projectCR);
-
-            EntityReference projectER = project.ToEntityReference();
-
-            //Declare and add a new CreateRequest for the Project Task to the ExecuteTransactionRequest
-            Guid projectTaskID = Guid.NewGuid();
-            Entity projectTask = new Entity("msdyn_projecttask", projectTaskID);
-            projectTask["msdyn_project"] = projectER;
-            projectTask["msdyn_subject"] = "Demo 1 Project Task";
-            projectTask["msdyn_effort"] = 4d;
-            projectTask["msdyn_scheduledstart"] = DateTime.Today;
-            projectTask["msdyn_scheduledend"] = DateTime.Today.AddDays(5);
-            projectTask["msdyn_progress"] = 0.34m;
-            projectTask["msdyn_start"] = DateTime.Now.AddDays(1);
-
-            CreateRequest projectTaskCR = new CreateRequest { Target = projectTask };
-            transactionReq.Requests.Add(projectTaskCR);
-
-            Console.WriteLine("Attempting to Create Project and Project Task...");
-
-            //Attempt to execute the Transaction
             try
             {
-                service.Execute(transactionReq);
+                service.Execute(request);
+                throw new InvalidOperationException(
+                    $"Standard task CRUD unexpectedly succeeded. Inspect project {project.Id} and task {task.Id}.");
             }
             catch (FaultException<OrganizationServiceFault> ex)
             {
-                Console.WriteLine($"Could not complete ExecuteTransactionRequest. {ex.Message}.");
+                Console.WriteLine($"Transaction rejected ({ex.Detail.ErrorCode}): {ex.Detail.Message}");
+                Console.WriteLine("All creates in ExecuteTransaction roll back on failure, including the project.");
             }
-
-            Console.WriteLine("Demo 1 Complete. Press Return to continue.");
-            Console.ReadLine();
-
-            /*
-             * Demo 2
-             * Here, we use the Schedule API instead to Create a project, team member four tasks and two resource assignments
-             * Demo is adapted from the sample found here: https://docs.microsoft.com/en-us/dynamics365/project-operations/project-management/schedule-api-preview#sample-scenario?WT.mc_id=BA-MVP-5003861
-             * Note for Project Task Create, it is not possible to map values to the following columns: msdyn_progress, msdyn_start
-             * And for Resource Assignment: msdyn_start, msdyn_finish
-            */
-
-            //Create the Project
-            Console.WriteLine("Attempting to Create Project using msdyn_CreateProjectV1 API...");
-            project["msdyn_subject"] = "Demo 2 Project";
-            CallCreateProjectAction(project, service);
-            Console.WriteLine($"Project with ID {project.Id} successfully created!");
-
-            //Create the Team Member
-            Console.WriteLine("Attempting to Create Team Member for Project using msdyn_CreateTeamMemberV1 API...");
-            var teamMember = new Entity("msdyn_projectteam", Guid.NewGuid());
-            teamMember["msdyn_name"] = $"TM {DateTime.Now.ToShortTimeString()}";
-            teamMember["msdyn_project"] = projectER;
-            string createTeamMemberResponse = CallCreateTeamMemberAction(teamMember, service);
-            Console.WriteLine($"Team Member with ID {createTeamMemberResponse} created successfully!");
-
-            //Create an OperationSet for all subsequence actions
-            var description = $"My Create demo {DateTime.Now.ToShortTimeString()}";
-            var createOperationSetId = CallCreateOperationSetAction(project.Id, description, service);
-            Console.WriteLine($"Successfully generated OperationSet with ID {createOperationSetId}");
-
-            //Build Tasks for the OperationSet
-            var task1 = GetTask("1WW", projectER, service);
-            var task2 = GetTask("2XX", projectER, service, task1.ToEntityReference());
-            var task3 = GetTask("3YY", projectER, service);
-            var task4 = GetTask("4ZZ", projectER, service );
-
-            //Build ResourceAssignments for the OperationSet
-            var assignment1 = GetResourceAssignment("R1", teamMember, task2, project);
-            var assignment2 = GetResourceAssignment("R2", teamMember, task3, project);
-
-            //Actually create the Tasks / Resource Assignments
-            //Note that we must explicetely Execute the OperationSet for all rows to be created.
-            var task1Response = CallPssCreateAction(task1, createOperationSetId, service);
-            var task2Response = CallPssCreateAction(task2, createOperationSetId, service);
-            var task3Response = CallPssCreateAction(task3, createOperationSetId, service);
-            var task4Response = CallPssCreateAction(task4, createOperationSetId, service);
-
-            var assignment1Response = CallPssCreateAction(assignment1, createOperationSetId, service);
-            var assignment2Response = CallPssCreateAction(assignment2, createOperationSetId, service);
-
-            Console.Write($"OperationSet ID {createOperationSetId} ready to execute...");
-            Console.ReadLine();
-
-            CallExecuteOperationSetAction(createOperationSetId, service);
-
-            Console.Write($"OperationSet ID {createOperationSetId} executed successfully!");
-            Console.ReadLine();
-
-            Console.WriteLine("Demo 2 Complete. Press Return to continue.");
-
-            /*
-             * Demo 3
-             * Here, we use the Schedule API instead to Update the Project created in Demo 2
-             * IMPORTANT: Ensure that the previous Create OperationSet has a Status of "Complete" before executing this demo.
-             * Demo is adapted from the sample found here: https://docs.microsoft.com/en-us/dynamics365/project-operations/project-management/schedule-api-preview#sample-scenario?WT.mc_id=BA-MVP-5003861
-            */
-
-            //Create an OperationSet for all subsequence actions
-            description = $"My Update demo {DateTime.Now.ToShortTimeString()}";
-            var updateOperationSetId = CallCreateOperationSetAction(project.Id, description, service);
-            Console.WriteLine($"Successfully generated OperationSet with ID {createOperationSetId}");
-
-            task2["msdyn_subject"] = "Updated Task";
-            var task2UpdateResponse = CallPssUpdateAction(task2, updateOperationSetId, service);
-
-            project["msdyn_subject"] = $"Proj update {DateTime.Now.ToShortTimeString()}";
-            var projectUpdateResponse = CallPssUpdateAction(project, updateOperationSetId, service);
-
-            Console.Write($"OperationSet ID {updateOperationSetId} ready to execute...");
-            Console.ReadLine();
-
-            CallExecuteOperationSetAction(updateOperationSetId, service);
-
-            Console.Write($"OperationSet ID {updateOperationSetId} executed successfully!");
-            Console.ReadLine();
-
-            Console.WriteLine("Demo 3 Complete. Press Return to continue.");
-            Console.ReadLine();
-
-            /*
-             * Demo 4
-             * Finally, we tidy-up by deleting everything created in Demo 2
-             * Demo is adapted from the sample found here: https://docs.microsoft.com/en-us/dynamics365/project-operations/project-management/schedule-api-preview#sample-scenario?WT.mc_id=BA-MVP-5003861
-            */
-
-            //Create an OperationSet for all subsequence actions
-            description = $"My Update demo {DateTime.Now.ToShortTimeString()}";
-            var deleteOperationSetId = CallCreateOperationSetAction(project.Id, description, service);
-            Console.WriteLine($"Successfully generated OperationSet with ID {deleteOperationSetId}");
-
-            var task4DeleteResponse = CallPssDeleteAction(task4.Id.ToString(), task4.LogicalName, deleteOperationSetId, service);
-            var assignment2DeleteResponse = CallPssDeleteAction(assignment2.Id.ToString(), assignment2.LogicalName, deleteOperationSetId, service);
-            
-            Console.Write($"OperationSet ID {deleteOperationSetId} ready to execute...");
-            Console.ReadLine();
-
-            CallExecuteOperationSetAction(deleteOperationSetId, service);
-
-            Console.Write($"OperationSet ID {deleteOperationSetId} executed successfully!");
-            Console.ReadLine();
-
-            Console.WriteLine("Demo 5 Complete. Press Return to continue.");
-            Console.ReadLine();
         }
 
-        /// <summary>
-        /// Calls the action to create a new project
-        /// </summary>
-        /// <param name="project">Project</param>
-        /// <returns>project Id</returns>
-        private static void CallCreateProjectAction(Entity project, IOrganizationService service)
+        private static Entity CreateProject(IOrganizationService service, string subject)
         {
-            OrganizationRequest createProjectRequest = new OrganizationRequest("msdyn_CreateProjectV1");
-            createProjectRequest["Project"] = project;
-            service.Execute(createProjectRequest);
-        }
-        /// <summary>
-        /// Calls the action to create a new project team member
-        /// </summary>
-        /// <param name="teamMember">Project team member</param>
-        /// <returns>project team member Id</returns>
-        private static string CallCreateTeamMemberAction(Entity teamMember, IOrganizationService service)
-        {
-            OrganizationRequest request = new OrganizationRequest("msdyn_CreateTeamMemberV1");
-            request["TeamMember"] = teamMember;
-            OrganizationResponse response = service.Execute(request);
-            return (string)response["TeamMemberId"];
+            var project = new Entity("msdyn_project", Guid.NewGuid());
+            project["msdyn_subject"] = $"{subject} {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss}";
+            var request = new OrganizationRequest("msdyn_CreateProjectV1");
+            request["Project"] = project;
+            project.Id = ReadId(service.Execute(request), "ProjectId");
+            Console.WriteLine($"Created project {project.Id}. Project/team creation is outside OperationSets.");
+            return project;
         }
 
-        /// <summary>
-        /// Calls the action to create an operationSet
-        /// </summary>
-        /// <param name="projectId">project id for the operations to be included in this operationSet</param>
-        /// <param name="description">description of this operationSet</param>
-        /// <returns>operationSet id</returns>
-        private static string CallCreateOperationSetAction(Guid projectId, string description, IOrganizationService service)
+        private static Guid ReadId(OrganizationResponse response, string key)
         {
-            OrganizationRequest operationSetRequest = new OrganizationRequest("msdyn_CreateOperationSetV1");
-            operationSetRequest["ProjectId"] = projectId.ToString();
-            operationSetRequest["Description"] = description;
-            OrganizationResponse response = service.Execute(operationSetRequest);
-            return response["OperationSetId"].ToString();
+            if (!response.Results.TryGetValue(key, out var value) || !(value is string text) ||
+                !Guid.TryParse(text, out var id) || id == Guid.Empty)
+            {
+                throw new InvalidOperationException($"The API did not return a valid {key} string.");
+            }
+            return id;
         }
-        private static Entity GetTask(string name, EntityReference projectReference, IOrganizationService service, EntityReference parentReference = null)
+
+        private static void RequireApis(IOrganizationService service, params string[] names)
         {
+            var query = new QueryExpression("customapi") { ColumnSet = new ColumnSet("uniquename") };
+            query.Criteria.AddCondition("uniquename", ConditionOperator.In, names.Cast<object>().ToArray());
+            query.Criteria.AddCondition("isprivate", ConditionOperator.Equal, false);
+            var available = service.RetrieveMultiple(query).Entities
+                .Select(entity => entity.GetAttributeValue<string>("uniquename")).ToArray();
+            var missing = names.Except(available).ToArray();
+            if (missing.Length != 0)
+            {
+                throw new InvalidOperationException($"Required public APIs are unavailable: {string.Join(", ", missing)}.");
+            }
+        }
+
+        internal static void RunOperationSet(IOrganizationService service, Guid projectId,
+            string description, Action<string> queue)
+        {
+            var create = new OrganizationRequest("msdyn_CreateOperationSetV1");
+            create["ProjectId"] = projectId.ToString();
+            create["Description"] = description;
+            var id = ReadId(service.Execute(create), "OperationSetId").ToString();
+            Console.WriteLine($"Created OperationSet {id}: {description}.");
+            var submissionAttempted = false;
+            try
+            {
+                queue(id);
+                var execute = new OrganizationRequest("msdyn_ExecuteOperationSetV1");
+                execute["OperationSetId"] = id;
+                // A transport failure can occur after acceptance; never automatically resubmit or abandon it.
+                submissionAttempted = true;
+                var response = ReadOperationResponse(service.Execute(execute));
+                if (ReadOperationSetId(response) != id)
+                {
+                    throw new InvalidOperationException("Execution returned a different OperationSetId.");
+                }
+                Console.WriteLine($"OperationSet {id} submission acknowledged; waiting for completion.");
+                WaitForOperationSet(service, id, CompletionTimeout);
+            }
+            catch (Exception original)
+            {
+                Console.Error.WriteLine($"OperationSet {id} did not finish successfully. Inspect Operations Sets and PSS Error Logs.");
+                if (!submissionAttempted)
+                {
+                    try
+                    {
+                        var abandon = new OrganizationRequest("msdyn_AbandonOperationSetV1");
+                        abandon["OperationSetId"] = id;
+                        ReadOperationResponse(service.Execute(abandon));
+                        Console.Error.WriteLine($"Abandoned unsubmitted OperationSet {id}.");
+                    }
+                    catch (Exception cleanup)
+                    {
+                        throw new AggregateException($"OperationSet {id} failed and abandonment also failed.", original, cleanup);
+                    }
+                }
+                throw;
+            }
+        }
+
+        internal static JToken ReadOperationResponse(OrganizationResponse response)
+        {
+            if (!response.Results.TryGetValue("OperationSetResponse", out var value) ||
+                !(value is string json) || string.IsNullOrWhiteSpace(json))
+            {
+                throw new InvalidOperationException("The API did not return an OperationSetResponse string.");
+            }
+            var token = JToken.Parse(json);
+            if (!(token is JObject) && !(token is JArray))
+            {
+                throw new InvalidOperationException("OperationSetResponse must contain a JSON object or array.");
+            }
+            return token;
+        }
+
+        internal static string ReadOperationSetId(JToken response)
+        {
+            var objects = new[] { response }.Concat(((JContainer)response).Descendants()).OfType<JObject>().ToArray();
+            // Live responses also serialize operation details as Key/Value entries, not named JSON properties.
+            var values = objects.SelectMany(obj => obj.Properties())
+                .Where(property => string.Equals(property.Name, "operationSetId", StringComparison.OrdinalIgnoreCase))
+                .Select(property => property.Value)
+                .Concat(objects.Where(obj => obj["Key"]?.Type == JTokenType.String &&
+                    string.Equals((string)obj["Key"], "operationSetId", StringComparison.OrdinalIgnoreCase))
+                    .Select(obj => obj["Value"])).ToArray();
+            var ids = new HashSet<Guid>();
+            foreach (var value in values)
+            {
+                if (value == null || value.Type != JTokenType.String || !Guid.TryParse((string)value, out var id) || id == Guid.Empty)
+                {
+                    throw new InvalidOperationException("OperationSetResponse contains an invalid operationSetId.");
+                }
+                ids.Add(id);
+            }
+            if (ids.Count != 1)
+            {
+                throw new InvalidOperationException("OperationSetResponse must identify exactly one OperationSet.");
+            }
+            return ids.Single().ToString();
+        }
+
+        internal static void CallBulkAction(IOrganizationService service, string action,
+            string operationSetId, params Entity[] entities)
+        {
+            if (entities.Length == 0 || entities.Length > 200)
+            {
+                throw new ArgumentException("A demo OperationSet must contain between 1 and 200 entity operations.", nameof(entities));
+            }
+            var request = new OrganizationRequest(action);
+            request["EntityCollection"] = new EntityCollection(entities);
+            request["OperationSetId"] = operationSetId;
+            ReadOperationResponse(service.Execute(request));
+        }
+
+        internal static void WaitForOperationSet(IOrganizationService service, string id, TimeSpan timeout)
+        {
+            var watch = Stopwatch.StartNew();
+            while (true)
+            {
+                var row = service.Retrieve("msdyn_operationset", Guid.Parse(id), new ColumnSet("msdyn_status"));
+                var status = row.GetAttributeValue<OptionSetValue>("msdyn_status");
+                if (status == null)
+                {
+                    throw new InvalidOperationException($"OperationSet {id} did not return msdyn_status.");
+                }
+                switch ((OperationSetStatus)status.Value)
+                {
+                    case OperationSetStatus.Completed:
+                        Console.WriteLine($"OperationSet {id} completed.");
+                        return;
+                    case OperationSetStatus.Abandoned:
+                    case OperationSetStatus.Failed:
+                        throw new InvalidOperationException($"OperationSet {id} is abandoned or failed (status {status.Value}).");
+                    case OperationSetStatus.Open:
+                    case OperationSetStatus.Pending:
+                        break;
+                    default:
+                        throw new InvalidOperationException($"OperationSet {id} has an unknown status {status.Value}.");
+                }
+                if (watch.Elapsed >= timeout)
+                {
+                    throw new TimeoutException($"OperationSet {id} did not complete within {timeout}. Do not automatically retry.");
+                }
+                Thread.Sleep(TimeSpan.FromSeconds(1));
+            }
+        }
+
+        internal static string SerializeContours(IReadOnlyCollection<UpdatedContour> contours)
+        {
+            if (contours.Count == 0 || contours.Count > 100)
+            {
+                throw new ArgumentException("Provide between 1 and 100 contour time slices.", nameof(contours));
+            }
+            var ordered = contours.OrderBy(item => item.Start).ToArray();
+            DateTime? previousEnd = null;
+            foreach (var contour in ordered)
+            {
+                if (contour.Start.Kind != DateTimeKind.Utc || contour.End.Kind != DateTimeKind.Utc ||
+                    contour.End <= contour.Start || contour.Minutes < 0 ||
+                    contour.Minutes > (decimal)(contour.End - contour.Start).TotalMinutes ||
+                    (previousEnd.HasValue && contour.Start < previousEnd.Value))
+                {
+                    throw new ArgumentException("Contours require nonoverlapping UTC ranges and valid nonnegative minutes.", nameof(contours));
+                }
+                previousEnd = contour.End;
+            }
+            return JsonConvert.SerializeObject(ordered);
+        }
+
+        internal static void VerifyContours(string plannedWork, IReadOnlyCollection<UpdatedContour> expected)
+        {
+            if (string.IsNullOrWhiteSpace(plannedWork))
+            {
+                throw new InvalidOperationException("The assignment did not return planned work.");
+            }
+            var slices = JArray.Parse(plannedWork).Select(token =>
+            {
+                if (!(token is JObject row) || row["Start"] == null || row["End"] == null ||
+                    (row["Hours"]?.Type != JTokenType.Float && row["Hours"]?.Type != JTokenType.Integer))
+                {
+                    throw new InvalidOperationException("Planned work must contain Start, End and numeric Hours.");
+                }
+                var start = row["Start"].ToObject<DateTimeOffset>();
+                var end = row["End"].ToObject<DateTimeOffset>();
+                var minutes = row["Hours"].Value<decimal>() * 60m;
+                if (end <= start || minutes < 0)
+                {
+                    throw new InvalidOperationException("Planned work contains an invalid time slice.");
+                }
+                return new { Start = start, End = end, Minutes = minutes };
+            }).ToArray();
+            foreach (var contour in expected)
+            {
+                var start = new DateTimeOffset(contour.Start);
+                var end = new DateTimeOffset(contour.End);
+                var overlapping = slices.Where(slice => slice.Start < end && slice.End > start).ToArray();
+                if (overlapping.Any(slice => slice.Start < start || slice.End > end) ||
+                    overlapping.Sum(slice => slice.Minutes) != contour.Minutes)
+                {
+                    throw new InvalidOperationException($"Planned work does not match {contour.Minutes} minutes in {start:o} to {end:o}.");
+                }
+            }
+        }
+
+        private static EntityReference GetBucket(IOrganizationService service, EntityReference project)
+        {
+            var query = new QueryExpression("msdyn_projectbucket") { ColumnSet = new ColumnSet(false) };
+            query.Criteria.AddCondition("msdyn_project", ConditionOperator.Equal, project.Id);
+            var buckets = service.RetrieveMultiple(query).Entities;
+            if (buckets.Count != 1)
+            {
+                throw new InvalidOperationException($"Expected one default bucket for new project {project.Id}; found {buckets.Count}.");
+            }
+            return buckets[0].ToEntityReference();
+        }
+
+        private static Entity GetTask(string name, EntityReference project, EntityReference bucket,
+            EntityReference parent = null)
+        {
+            var start = DateTime.UtcNow.Date.AddDays(1);
+            while (start.DayOfWeek == DayOfWeek.Saturday || start.DayOfWeek == DayOfWeek.Sunday)
+            {
+                start = start.AddDays(1);
+            }
             var task = new Entity("msdyn_projecttask", Guid.NewGuid());
-            task["msdyn_project"] = projectReference;
+            task["msdyn_project"] = project;
+            task["msdyn_projectbucket"] = bucket;
             task["msdyn_subject"] = name;
             task["msdyn_effort"] = 4d;
-            task["msdyn_scheduledstart"] = DateTime.Today;
-            task["msdyn_scheduledend"] = DateTime.Today.AddDays(5);
-            task["msdyn_projectbucket"] = GetBucket(projectReference, service).ToEntityReference();
+            task["msdyn_scheduledstart"] = start;
+            task["msdyn_scheduledend"] = start.AddDays(5);
             task["msdyn_LinkStatus"] = new OptionSetValue(192350000);
-
-            if (parentReference == null)
+            if (parent == null)
             {
                 task["msdyn_outlinelevel"] = 1;
             }
             else
             {
-                task["msdyn_parenttask"] = parentReference;
+                task["msdyn_parenttask"] = parent;
             }
-
             return task;
-        }
-
-        private static Entity GetBucket(EntityReference projectReference, IOrganizationService service)
-        {
-            var bucketCollection = GetDefaultBucket(projectReference, service);
-            if (bucketCollection.Entities.Count > 0)
-            {
-                return bucketCollection[0].ToEntity<Entity>();
-            }
-
-            throw new Exception($"Please open project with id {projectReference.Id} in the Dynamics UI and navigate to the Tasks tab");
-        }
-
-        private static EntityCollection GetDefaultBucket(EntityReference projectReference, IOrganizationService service)
-        {
-            var columnsToFetch = new ColumnSet("msdyn_project", "msdyn_name");
-            var getDefaultBucket = new QueryExpression("msdyn_projectbucket")
-            {
-                ColumnSet = columnsToFetch,
-                Criteria =
-        {
-            Conditions =
-            {
-                new ConditionExpression("msdyn_project", ConditionOperator.Equal, projectReference.Id),
-                new ConditionExpression("msdyn_name", ConditionOperator.Equal, "Bucket 1")
-            }
-        }
-            };
-
-            return service.RetrieveMultiple(getDefaultBucket);
         }
 
         private static Entity GetResourceAssignment(string name, Entity teamMember, Entity task, Entity project)
@@ -276,91 +440,45 @@ namespace ScheduleAPIConsoleDemo
             assignment["msdyn_taskid"] = task.ToEntityReference();
             assignment["msdyn_projectid"] = project.ToEntityReference();
             assignment["msdyn_name"] = name;
-
             return assignment;
         }
 
-        /// <summary>
-        /// Calls the action to create an entity, only Task and Resource Assignment for now
-        /// </summary>
-        /// <param name="entity">Task or Resource Assignment</param>
-        /// <param name="createOperationSetId">operationSet id</param>
-        /// <returns>OperationSetResponse</returns>
-        private static OperationSetResponse CallPssCreateAction(Entity entity, string operationSetId, IOrganizationService service)
+        private static void VerifySubject(IOrganizationService service, Entity expected)
         {
-            OrganizationRequest operationSetRequest = new OrganizationRequest("msdyn_PssCreateV1");
-            operationSetRequest["Entity"] = entity;
-            operationSetRequest["OperationSetId"] = operationSetId;
-            return GetOperationSetResponseFromOrgResponse(service.Execute(operationSetRequest));
+            var actual = service.Retrieve(expected.LogicalName, expected.Id, new ColumnSet("msdyn_subject"));
+            if (actual.GetAttributeValue<string>("msdyn_subject") != expected.GetAttributeValue<string>("msdyn_subject"))
+            {
+                throw new InvalidOperationException($"Subject update was not persisted for {expected.LogicalName} {expected.Id}.");
+            }
         }
 
-        private static OperationSetResponse GetOperationSetResponseFromOrgResponse(OrganizationResponse orgResponse)
+        private static void VerifyDeleted(IOrganizationService service, Entity entity)
         {
-            return JsonConvert.DeserializeObject<OperationSetResponse>((string)orgResponse.Results["OperationSetResponse"]);
+            var query = new QueryExpression(entity.LogicalName) { ColumnSet = new ColumnSet(false), TopCount = 1 };
+            query.Criteria.AddCondition(entity.LogicalName + "id", ConditionOperator.Equal, entity.Id);
+            if (service.RetrieveMultiple(query).Entities.Count != 0)
+            {
+                throw new InvalidOperationException($"Deletion was not persisted for {entity.LogicalName} {entity.Id}.");
+            }
         }
 
-        /// <summary>
-        /// Calls the action to execute requests in an operationSet
-        /// </summary>
-        /// <param name="createOperationSetId">operationSet id</param>
-        /// <returns>OperationSetResponse</returns>
-        private static OperationSetResponse CallExecuteOperationSetAction(string operationSetId, IOrganizationService service)
+        private static void Pause(string message)
         {
-            OrganizationRequest operationSetRequest = new OrganizationRequest("msdyn_ExecuteOperationSetV1");
-            operationSetRequest["OperationSetId"] = operationSetId;
-            return GetOperationSetResponseFromOrgResponse(service.Execute(operationSetRequest));
-        }
-
-        /// <summary>
-        /// Calls the action to update an entity, only Task for now
-        /// </summary>
-        /// <param name="entity">Task or Resource Assignment</param>
-        /// <param name="operationSetId">operationSet Id</param>
-        /// <returns>OperationSetResponse</returns>
-        private static OperationSetResponse CallPssUpdateAction(Entity entity, string operationSetId, IOrganizationService service)
-        {
-            OrganizationRequest operationSetRequest = new OrganizationRequest("msdyn_PssUpdateV1");
-            operationSetRequest["Entity"] = entity;
-            operationSetRequest["OperationSetId"] = operationSetId;
-            return GetOperationSetResponseFromOrgResponse(service.Execute(operationSetRequest));
-        }
-
-        /// <summary>
-        /// Calls the action to update an entity, only Task and Resource Assignment for now
-        /// </summary>
-        /// <param name="recordId">Id of the record to be deleted</param>
-        /// <param name="entityLogicalName">Entity logical name of the record</param>
-        /// <param name="operationSetId">OperationSet Id</param>
-        /// <returns>OperationSetResponse</returns>
-        private static OperationSetResponse CallPssDeleteAction(string recordId, string entityLogicalName, string operationSetId, IOrganizationService service)
-        {
-            OrganizationRequest operationSetRequest = new OrganizationRequest("msdyn_PssDeleteV1");
-            operationSetRequest["RecordId"] = recordId;
-            operationSetRequest["EntityLogicalName"] = entityLogicalName;
-            operationSetRequest["OperationSetId"] = operationSetId;
-            return GetOperationSetResponseFromOrgResponse(service.Execute(operationSetRequest));
+            Console.WriteLine(message);
+            if (!Console.IsInputRedirected)
+            {
+                Console.ReadLine();
+            }
         }
     }
+
+    public class UpdatedContour
+    {
+        [JsonProperty("start")]
+        public DateTime Start { get; set; }
+        [JsonProperty("end")]
+        public DateTime End { get; set; }
+        [JsonProperty("minutes")]
+        public decimal Minutes { get; set; }
+    }
 }
-
-#region OperationSetResponse DataContract --- Sample code ----
-[DataContract]
-public class OperationSetResponse
-{
-    [DataMember(Name = "createOperationSetId")]
-    public Guid createOperationSetId { get; set; }
-
-    [DataMember(Name = "operationSetDetailId")]
-    public Guid OperationSetDetailId { get; set; }
-
-    [DataMember(Name = "operationType")]
-    public string OperationType { get; set; }
-
-    [DataMember(Name = "recordId")]
-    public string RecordId { get; set; }
-
-    [DataMember(Name = "correlationId")]
-    public string CorrelationId { get; set; }
-}
-
-#endregion
